@@ -53,6 +53,10 @@ const (
 	sftpFsName               = "sftpfs"
 	logSenderSFTPCache       = "sftpCache"
 	maxSessionsPerConnection = 5
+	// how often the watchdog probes the backend
+	watchdogInterval = 30 * time.Second
+	// how long a probe can stay unanswered before the connection is closed, e.g. "10m"
+	watchdogTimeoutEnvVar = "SFTPGO_SFTPFS_WATCHDOG_TIMEOUT"
 )
 
 var (
@@ -465,7 +469,10 @@ func (fs *SFTPFs) Create(name string, flag, _ int) (File, PipeWriter, func(), er
 		if err != nil {
 			errTruncate = f.Truncate(n)
 		}
+		closeStart := time.Now()
 		errClose := f.Close()
+		fsLog(fs, logger.LevelDebug, "remote close of %q took %s, err: %v", name,
+			time.Since(closeStart).Round(time.Millisecond), errClose)
 		if err == nil && errClose != nil {
 			err = errClose
 		}
@@ -1064,24 +1071,51 @@ func (c *sftpConnection) getClient() (*sftp.Client, error) {
 	return c.sftpClient, err
 }
 
+// getWatchdogTimeout returns the timeout set in watchdogTimeoutEnvVar, or watchdogInterval
+// if it is unset, invalid or shorter.
+func getWatchdogTimeout(logSender string) time.Duration {
+	val := strings.TrimSpace(os.Getenv(watchdogTimeoutEnvVar))
+	if val == "" {
+		return watchdogInterval
+	}
+	d, err := time.ParseDuration(val)
+	if err != nil || d < watchdogInterval {
+		logger.Log(logger.LevelWarn, logSender, "", "ignoring %s=%q, it must be a duration of at least %s, using %s",
+			watchdogTimeoutEnvVar, val, watchdogInterval, watchdogInterval)
+		return watchdogInterval
+	}
+	return d
+}
+
 func (c *sftpConnection) Wait() {
 	done := make(chan struct{})
+	timeout := getWatchdogTimeout(c.logSender)
 
 	go func() {
 		var watchdogInProgress atomic.Bool
-		ticker := time.NewTicker(30 * time.Second)
+		var unansweredFor time.Duration
+		ticker := time.NewTicker(watchdogInterval)
 		defer ticker.Stop()
+		logger.Debug(c.logSender, "", "watchdog started, probe every %s, timeout %s", watchdogInterval, timeout)
 
 		for {
 			select {
 			case <-ticker.C:
 				if watchdogInProgress.Load() {
-					logger.Error(c.logSender, "", "watchdog still in progress, closing hanging connection")
-					c.sshClient.Close()
-					return
+					unansweredFor += watchdogInterval
+					if unansweredFor >= timeout {
+						logger.Error(c.logSender, "", "watchdog still in progress after %s, closing hanging connection",
+							unansweredFor)
+						c.sshClient.Close()
+						return
+					}
+					logger.Debug(c.logSender, "", "watchdog still in progress after %s, waiting up to %s",
+						unansweredFor, timeout)
+					continue
 				}
+				unansweredFor = 0
+				watchdogInProgress.Store(true)
 				go func() {
-					watchdogInProgress.Store(true)
 					defer watchdogInProgress.Store(false)
 
 					_, err := c.sftpClient.Getwd()
